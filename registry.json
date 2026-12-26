@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "key-account-bind",
+      "name": "Key Account Bind",
+      "description": "Binds downstream API keys to specific upstream credentials at scheduler.pick time, with optional filtering to credentials that have an account-level proxy assignment. v0.4.0 keeps existing bindings and adds proxy_required plus online-safe hot reload lifecycle support.",
+      "author": "shorttimefly / FFatTiger",
+      "version": "0.4.0",
+      "repository": "https://github.com/shorttimefly/cpa-key-account-bind",
+      "homepage": "https://github.com/shorttimefly/cpa-key-account-bind",
+      "license": "MIT",
+      "tags": ["Scheduler", "Auth", "Isolation", "Proxy"],
+      "locales": {
+        "zh-CN": {
+          "name": "Key Account Bind",
+          "description": "将下游 API Key 绑定到指定上游账号，并可选仅调度已分配代理的账号。v0.4.0 支持 proxy_required 和在线安全热重载。"
+        }
+      },
+      "install": {
+        "type": "github-release"
+      }
+    }
+  ]
+}
