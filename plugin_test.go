@@ -192,6 +192,128 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
+func TestProxyRequiredDefaultsOffForLegacyConfiguration(t *testing.T) {
+	p, err := parsePolicy([]byte(`bindings: ["sk-a=auth-*"]`))
+	if err != nil {
+		t.Fatalf("parse legacy config: %v", err)
+	}
+	if p.proxyRequired {
+		t.Fatal("legacy configuration unexpectedly enabled proxy_required")
+	}
+
+	p, err = parsePolicy([]byte("proxy_required: true\n"))
+	if err != nil {
+		t.Fatalf("parse proxy_required config: %v", err)
+	}
+	if !p.proxyRequired {
+		t.Fatal("proxy_required was not enabled")
+	}
+}
+
+func TestRegistrationAdvertisesProxyRequiredToggle(t *testing.T) {
+	out := handleConfigure([]byte(`{"config_yaml":""}`))
+	var env envelope
+	if err := json.Unmarshal(out, &env); err != nil || !env.OK {
+		t.Fatalf("registration failed: %s err=%v", out, err)
+	}
+	var response registrationResponse
+	if err := json.Unmarshal(env.Result, &response); err != nil {
+		t.Fatalf("decode registration response: %v", err)
+	}
+	for _, field := range response.Metadata.ConfigFields {
+		if field.Name == "proxy_required" {
+			if field.Type != "boolean" || field.Default != false {
+				t.Fatalf("proxy_required field = %#v, want boolean default false", field)
+			}
+			return
+		}
+	}
+	t.Fatal("registration did not advertise proxy_required")
+}
+
+func TestPluginQuiesceRejectsNewPicksUntilReconfigured(t *testing.T) {
+	mustConfigure(t, `bindings: ["sk-a=auth-*"]`)
+	req := schedulerPickRequest{
+		Options:    schedulerPickOptions{Headers: map[string][]string{"Authorization": {"Bearer sk-a"}}},
+		Candidates: []schedulerAuthCandidate{{ID: "auth-a"}},
+	}
+	if resp, err := pickResult(t, req); err != nil || !resp.Handled || resp.AuthID != "auth-a" {
+		t.Fatalf("pick before quiesce = %+v err=%+v, want auth-a", resp, err)
+	}
+
+	out := dispatch(methodQuiesce, nil)
+	var env envelope
+	if err := json.Unmarshal(out, &env); err != nil || !env.OK || env.Error != nil {
+		t.Fatalf("plugin.quiesce failed: %s err=%v env=%+v", out, err, env)
+	}
+
+	if _, err := pickResult(t, req); err == nil || err.Code != "plugin_quiesced" {
+		t.Fatalf("pick after quiesce error = %+v, want plugin_quiesced", err)
+	}
+
+	// CPA uses plugin.reconfigure when it rolls back a replacement. The old
+	// instance must become usable again without a process restart.
+	mustConfigure(t, `bindings: ["sk-a=auth-*"]`)
+	if resp, err := pickResult(t, req); err != nil || !resp.Handled || resp.AuthID != "auth-a" {
+		t.Fatalf("pick after reconfigure = %+v err=%+v, want auth-a", resp, err)
+	}
+}
+
+type blockingProxyProvider struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p blockingProxyProvider) assigned(candidates []schedulerAuthCandidate) (map[string]bool, error) {
+	close(p.entered)
+	<-p.release
+	assigned := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		assigned[candidate.ID] = true
+	}
+	return assigned, nil
+}
+
+func TestPluginQuiesceDoesNotInterruptPickAlreadyRunning(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	restore := setProxyAssignmentProviderForTest(blockingProxyProvider{entered: entered, release: release})
+	defer restore()
+
+	mustConfigure(t, `
+bindings: []
+unbound: passthrough
+proxy_required: true
+`)
+	req := schedulerPickRequest{
+		Options:    schedulerPickOptions{Headers: map[string][]string{"Authorization": {"Bearer sk-a"}}},
+		Candidates: []schedulerAuthCandidate{{ID: "auth-a"}},
+	}
+
+	type result struct {
+		resp schedulerPickResponse
+		err  *envelopeError
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := pickResult(t, req)
+		done <- result{resp: resp, err: err}
+	}()
+	<-entered
+
+	quiesce := dispatch(methodQuiesce, nil)
+	var env envelope
+	if err := json.Unmarshal(quiesce, &env); err != nil || !env.OK {
+		t.Fatalf("plugin.quiesce failed while pick was running: %s err=%v", quiesce, err)
+	}
+	close(release)
+
+	got := <-done
+	if got.err != nil || !got.resp.Handled || got.resp.AuthID != "auth-a" {
+		t.Fatalf("pick already running during quiesce = %+v err=%+v, want auth-a", got.resp, got.err)
+	}
+}
+
 func TestReconfigureSwapsPolicy(t *testing.T) {
 	mustConfigure(t, "bindings:\n  - key: k\n    allow: [\"old*\"]")
 	resp, err := pickResult(t, schedulerPickRequest{

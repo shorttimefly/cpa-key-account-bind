@@ -47,6 +47,25 @@ typedef struct {
 	cliproxy_host_free_fn free_buffer;
 } cliproxy_host_api;
 
+static const cliproxy_host_api* stored_host;
+
+static void store_host_api(const cliproxy_host_api* host) {
+	stored_host = host;
+}
+
+static int call_host_api(const char* method, const uint8_t* request, size_t request_len, cliproxy_buffer* response) {
+	if (stored_host == NULL || stored_host->call == NULL) {
+		return 1;
+	}
+	return stored_host->call(stored_host->host_ctx, method, request, request_len, response);
+}
+
+static void free_host_buffer(void* ptr, size_t len) {
+	if (stored_host != NULL && stored_host->free_buffer != NULL && ptr != NULL) {
+		stored_host->free_buffer(ptr, len);
+	}
+}
+
 typedef struct {
 	uint32_t abi_version;
 	cliproxy_plugin_call_fn call;
@@ -62,6 +81,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync/atomic"
 	"unsafe"
 )
@@ -69,6 +89,13 @@ import (
 // state holds the currently active policy. Swapped atomically on
 // plugin.register / plugin.reconfigure.
 var state atomic.Pointer[policy]
+
+// quiescing is set by CPA before a hot-reload replacement. The host already
+// prevents new scheduler calls during the reload and retries a stale call on
+// the replacement. Returning a coded error here closes the remaining race
+// where a call entered this instance just before the host published that
+// barrier. plugin.reconfigure clears the flag when CPA rolls the instance back.
+var quiescing atomic.Bool
 
 // envelope is the wire envelope every method call uses.
 type envelope struct {
@@ -102,10 +129,11 @@ func errorEnvelope(code, message string) []byte {
 }
 
 //export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
+	C.store_host_api(host)
 	plugin.abi_version = 1
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -148,7 +176,62 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() {}
+func cliproxyPluginShutdown() {
+	C.store_host_api(nil)
+	quiescing.Store(false)
+	resetProxyAssignmentCache()
+}
+
+// callHostJSON invokes a synchronous CPA host callback and unwraps the
+// standard plugin envelope. The callback is used only when proxy_required is
+// enabled, so legacy configurations never cross this boundary.
+func callHostJSON(method string, payload any) (json.RawMessage, error) {
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal host payload %s: %w", method, err)
+	}
+
+	cMethod := C.CString(method)
+	defer C.free(unsafe.Pointer(cMethod))
+
+	var response C.cliproxy_buffer
+	var requestPtr *C.uint8_t
+	if len(rawPayload) > 0 {
+		cPayload := C.CBytes(rawPayload)
+		if cPayload == nil {
+			return nil, fmt.Errorf("allocate host payload %s", method)
+		}
+		defer C.free(cPayload)
+		requestPtr = (*C.uint8_t)(cPayload)
+	}
+
+	code := C.call_host_api(cMethod, requestPtr, C.size_t(len(rawPayload)), &response)
+	var rawResponse []byte
+	if response.ptr != nil && response.len > 0 {
+		rawResponse = C.GoBytes(response.ptr, C.int(response.len))
+	}
+	if response.ptr != nil {
+		C.free_host_buffer(response.ptr, response.len)
+	}
+	if len(rawResponse) == 0 {
+		return nil, fmt.Errorf("host callback %s returned empty response, code=%d", method, int(code))
+	}
+
+	var env envelope
+	if err := json.Unmarshal(rawResponse, &env); err != nil {
+		return nil, fmt.Errorf("decode host envelope %s: %w", method, err)
+	}
+	if !env.OK {
+		if env.Error != nil {
+			return nil, fmt.Errorf("%s: %s", env.Error.Code, env.Error.Message)
+		}
+		return nil, fmt.Errorf("host callback %s failed", method)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("host callback %s returned code=%d", method, int(code))
+	}
+	return append(json.RawMessage(nil), env.Result...), nil
+}
 
 // safeCall dispatches one method with panic recovery. A plugin panic must
 // never take down the host process; we degrade to an error envelope instead
@@ -164,9 +247,11 @@ func safeCall(method string, req []byte) (out []byte) {
 
 func dispatch(method string, req []byte) []byte {
 	switch method {
-	case "plugin.register", "plugin.reconfigure":
+	case methodRegister, methodReconfigure:
 		return handleConfigure(req)
-	case "scheduler.pick":
+	case methodQuiesce:
+		return handleQuiesce()
+	case methodSchedulerPick:
 		return handlePick(req)
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method)

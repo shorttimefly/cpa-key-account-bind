@@ -17,10 +17,12 @@ import (
 //	  - key: "sk-tenant-b"
 //	    allow: ["codex-b*"]
 //	unbound: passthrough   # passthrough | deny  (default passthrough)
+//	proxy_required: false  # only choose auth records with an account proxy_url
 type pluginConfig struct {
-	Bindings bindingList `yaml:"bindings"`
-	Unbound  string      `yaml:"unbound"`
-	Strategy string      `yaml:"strategy"`
+	Bindings      bindingList `yaml:"bindings"`
+	Unbound       string      `yaml:"unbound"`
+	Strategy      string      `yaml:"strategy"`
+	ProxyRequired bool        `yaml:"proxy_required"`
 }
 
 // bindingList accepts either compact string entries or full object entries:
@@ -78,6 +80,10 @@ type policy struct {
 	// CPA plugin ABI cannot pass a filtered set back to the native selector, so
 	// the plugin mirrors the built-in strategy locally.
 	strategy string
+	// proxyRequired limits the eligible set to auth records with a non-empty
+	// account-level proxy_url. It is deliberately false by default so v0.3.x
+	// configurations keep their exact behavior after an in-place upgrade.
+	proxyRequired bool
 }
 
 type binding struct {
@@ -123,6 +129,7 @@ func parsePolicy(raw []byte) (*policy, error) {
 		return nil, errStrategy
 	}
 	p.strategy = strategy
+	p.proxyRequired = cfg.ProxyRequired
 	for i, rule := range cfg.Bindings {
 		key := strings.TrimSpace(rule.Key)
 		if key == "" {

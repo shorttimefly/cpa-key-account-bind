@@ -44,6 +44,7 @@ plugins:
         - "sk-tenant-b=codex-bob*.json,claude-main*.json"
       unbound: passthrough            # passthrough | deny
       strategy: round-robin           # round-robin | weighted-round-robin | fill-first
+      proxy_required: false           # true 时只允许账号文件存在有效 proxy_url
 ```
 
 也支持完整对象格式（两种可混用，效果相同）：
@@ -57,11 +58,49 @@ plugins:
 
 - `allow` 用 `path.Match` glob 匹配候选的 auth ID：OAuth 账号 = auth 文件名；openai-compatibility = `openai-compatibility:<channel>:<hash>`（channel 名可通配）。
 - 绑定的 key 认证走 header（`Authorization: Bearer` / `X-Api-Key` / `x-goog-api-key` 等）。**query 参数传 key 的客户端（`?key=`）调度器看不到**，会按未绑定处理——这类客户端请用 `passthrough` 或改用 header。
+- `proxy_required: true` 会在绑定规则过滤后继续筛选账号级代理。`proxy_url` 为空、`direct` 或 `none` 的账号会被排除。宿主无法提供账号文件状态时插件会拒绝本次调度，避免回落到无代理账号。
+- 需要让所有已认证 Key 共用“已分配代理”的动态池时，可以使用 `bindings: []`、`unbound: passthrough` 和 `proxy_required: true`。此模式由插件在代理账号子集内完成选择，不会把完整候选集交回宿主。
 - 修改配置即热生效（宿主 config watcher 触发 plugin.reconfigure）。
 
 ## 在管理面板里改配置
 
-插件在 CPAMC「插件启停与配置」页声明了可视化字段：`bindings` 数组（紧凑字符串格式，面板里直接增删行）、`unbound` 下拉框，以及 v0.3.0+ 的 `strategy` 下拉框。保存即写回 config.yaml 并热生效。
+插件在 CPAMC「插件启停与配置」页声明了可视化字段：`bindings` 数组（紧凑字符串格式，面板里直接增删行）、`unbound` 下拉框、`strategy` 下拉框，以及 `proxy_required` 开关。保存即写回 config.yaml 并热生效。
+
+### 从 v0.3.x 在线升级
+
+v0.4.0 保留插件 ID `key-account-bind` 和原有配置格式。旧配置没有 `proxy_required` 时默认关闭，原有绑定、拒绝和轮换行为保持不变。升级过程使用 CPA 的插件热重载，CPA 服务保持运行，已经进入上游调用的请求继续使用旧实例完成，调度阶段恰好遇到切换的请求会自动等待并重试到新实例。
+
+升级时请保留旧动态库文件，使用带版本号的新文件名触发真正的实例切换。下面的文件名适用于 Linux，其他系统只需替换动态库扩展名。
+
+1. 备份当前动态库和 `config.yaml`。
+2. 将新文件原子复制到插件目录，例如先写入 `key-account-bind-v0.4.0.so.uploading`，完成后再改名为 `key-account-bind-v0.4.0.so`。不要覆盖正在使用的同名文件。
+3. 在管理面板保存一次该插件配置，或者把 `plugins.configs.key-account-bind.store.version` 更新为 `0.4.0`。这会让配置 watcher 调用 CPA 的热重载流程。
+4. 等待日志出现新版本注册成功和 `plugin hot reloaded`，确认面板出现 `proxy_required` 开关。热重载失败时 CPA 会保留旧实例继续服务。
+5. 先保持 `proxy_required: false` 做一次请求验证，再改为 `true`。宿主版本需要提供 `host.auth.list` 和 `host.auth.get` 才能开启代理筛选。
+6. 观察一段时间后再清理旧动态库。需要回滚时把 `store.version` 改回旧版本，CPA 会按相同流程切回旧实例。
+
+这套流程不需要停止 CPA，也不需要让客户重新连接。插件只参与 `scheduler.pick`，所以切换窗口不会中断已经选定账号的上游请求。
+
+严格按 Key 隔离并要求账号有代理时：
+
+```yaml
+bindings:
+  - "sk-tenant-a=claude-team-a-*.json"
+unbound: deny
+strategy: round-robin
+proxy_required: true
+```
+
+所有已认证 Key 共用已分配代理账号时：
+
+```yaml
+bindings: []
+unbound: passthrough
+strategy: round-robin
+proxy_required: true
+```
+
+开启 `proxy_required` 后，如果仍配置了显式 `bindings`，客户端必须通过请求头传递 Key。插件无法从 query 参数或没有身份信息的内部请求中安全执行绑定，会直接返回 `key_not_visible`。
 
 ## 注意事项
 
@@ -69,7 +108,8 @@ plugins:
 2. **与其他 scheduler 类插件互斥**：宿主只把第一个注册的 scheduler 插件接入调度链。先卸载 cpa-key-policy 之类再启用本插件。
 3. 绑定 key 仍必须存在于原生 `api-keys`——本插件不负责认证，只负责调度隔离。两层正交，原生认证失败照样 401。
 4. 当前 CPA 插件 ABI 不能把“过滤后的候选集”交回原生调度器，因此 `strategy` 由插件独立配置；请与全局 `routing.strategy` 保持一致。省略时默认 `round-robin`。
-5. 兼容 CLIProxyAPI v7.2.x（在 v7.2.146 实测）。
+5. `proxy_required` 通过宿主 `host.auth.list` / `host.auth.get` 读取账号文件状态，只在该开关开启时启用。读取失败会失败关闭，不会放行无代理账号。宿主不支持这些回调时，开启该开关会拒绝调度，关闭该开关仍保持旧版行为。
+6. 原有按 Key 绑定功能兼容 CLIProxyAPI v7.2.x（在 v7.2.146 实测）。`proxy_required` 应在提供 `host.auth.list` / `host.auth.get` 的宿主版本上启用，并先按下文步骤做一次验证。
 
 ## 安装
 

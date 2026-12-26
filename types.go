@@ -7,6 +7,7 @@ package main
 
 const (
 	methodRegister      = "plugin.register"
+	methodQuiesce       = "plugin.quiesce"
 	methodReconfigure   = "plugin.reconfigure"
 	methodSchedulerPick = "scheduler.pick"
 )
@@ -35,6 +36,7 @@ type registrationMetadata struct {
 type configField struct {
 	Name        string   `json:"Name"`
 	Type        string   `json:"Type"`
+	Default     any      `json:"Default,omitempty"`
 	EnumValues  []string `json:"EnumValues,omitempty"`
 	Description string   `json:"Description,omitempty"`
 }
