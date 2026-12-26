@@ -10,7 +10,12 @@
       "repository": "https://github.com/shorttimefly/cpa-key-account-bind",
       "homepage": "https://github.com/shorttimefly/cpa-key-account-bind",
       "license": "MIT",
-      "tags": ["Scheduler", "Auth", "Isolation", "Proxy"],
+      "tags": [
+        "Scheduler",
+        "Auth",
+        "Isolation",
+        "Proxy"
+      ],
       "locales": {
         "zh-CN": {
           "name": "Key Account Bind",
@@ -18,7 +23,23 @@
         }
       },
       "install": {
-        "type": "github-release"
+        "type": "direct",
+        "artifacts": [
+          {
+            "goos": "linux",
+            "goarch": "amd64",
+            "url": "https://github.com/shorttimefly/cpa-key-account-bind/releases/download/v0.4.0/key-account-bind_0.4.0_linux_amd64.zip",
+            "sha256": "e4349d1a77293a86c17f3f3c13fadc2fe45788b189ddf81cccf7951c3663f5f0",
+            "size": 2416684
+          },
+          {
+            "goos": "linux",
+            "goarch": "arm64",
+            "url": "https://github.com/shorttimefly/cpa-key-account-bind/releases/download/v0.4.0/key-account-bind_0.4.0_linux_arm64.zip",
+            "sha256": "b4e8862295df34852a4d7c51ca895b84ebe0ee0e3cdd70fffbc301a7c4493edd",
+            "size": 2192316
+          }
+        ]
       }
     }
   ]
